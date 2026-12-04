@@ -30,15 +30,18 @@
 | TRAP-50 | BM25F 文本分与属性向量余弦分异构尺度融合采用分位数秩归一化与 RRF，任意放大某路分数倍数不改变排序 | `src/reagent_index_ops/search_executor/hybrid_ranker.py` | `tests/test_search_executor.py` |
 | TRAP-53 | 单条检索与批量拼批检索输出严格保持批不变性（Batch Invariance），批内顺序与干扰查询不污染目标排序与分数 | `src/reagent_index_ops/search_executor/hybrid_ranker.py` `src/reagent_index_ops/search_executor/service.py` | `tests/test_search_executor.py` |
 | TRAP-54 | 世代切换、紧急撤单或回滚后自动作废旧世代/旧墓碑指纹对应的查询缓存并触发重算，杜绝读到已撤单陈旧命中 | `src/reagent_index_ops/epoch_switcher/switch_controller.py` `src/reagent_index_ops/search_executor/service.py` | `tests/test_epoch_switcher.py` `tests/test_search_executor.py` |
+| TRAP-55 | 集中撤单/过期采用墓碑原地屏蔽与延迟物理净化时，BM25F 文档总数、文档频率（DF）与字段平均长度必须在查询时按「未撤单且落在半开有效期内」的活集重算，避免死批次稀释稀有词 IDF、扭曲长度归一化并颠倒健康批次排位；活集视图为只读有界扫描，在线响应时间不随撤单量恶化 | `src/reagent_index_ops/search_executor/hybrid_ranker.py` | `tests/test_live_statistics_purge.py` |
+| TRAP-56 | 增量提交命中当前已撤单墓碑覆盖的批次时，在世代合并落盘前物理净化该批次（不进文档集、不写倒排、不进统计），已撤批次不得继续占位、拦下健康批次；原始增量段载荷保持不可变以便审计 | `src/reagent_index_ops/segment_committer/commit_engine.py` `src/reagent_index_ops/segment_committer/service.py` | `tests/test_live_statistics_purge.py` |
+| TRAP-57 | 倒排世代更新、发布台账 COMMIT 留痕与旧查询缓存失效必须在同一 SQLite 事务内一同生效；台账写入失败整体回滚，锁版本、激活世代指针与缓存全部保留旧版，杜绝半成品发布 | `src/reagent_index_ops/core/index_catalog.py` `src/reagent_index_ops/segment_committer/service.py` | `tests/test_live_statistics_purge.py` |
 
 ## 状态传播与持久化契约
 
 所有核心状态持久化在 `src/reagent_index_ops/core/index_catalog.py` 管理的 SQLite WAL 数据库中，跨模块版本传播路径为：
 
 1. `batch_ingestor` 产出校验后的 `ValidatedLotRecord` 与隔离的 `RejectedLotRecord`；
-2. `inverted_delta` 基于校验批次构建 `InvertedDeltaSegment`（倒排词项表、BM25F 字段统计、8 维属性向量）；
-3. `segment_committer` 通过乐观锁版本号将增量段合并提交为不可变 `IndexGeneration` 并记录重叠冲突告警；
+2. `inverted_delta` 基于校验批次构建 `InvertedDeltaSegment`（倒排词项表、BM25F 字段统计、8 维属性向量），原始增量段一经构建保持不可变；
+3. `segment_committer` 读取当前激活撤单墓碑，在合并快照中物理净化已撤批次（TRAP-56），通过乐观锁版本号将增量段合并提交为不可变 `IndexGeneration`，并在同一事务内追加发布台账与清理旧缓存（TRAP-57），同时记录重叠冲突告警；
 4. `recall_revoker` 写入 `RevocationTombstone`，扫描受影响世代并推荐 `RollbackTargetPlan`；
 5. `epoch_switcher` 原子切换 `active_generation_id`，递增 `epoch_revision`，主动清理失效的 `query_cache`；
-6. `search_executor` 读取 `active_generation_id` 与最新 `tombstone_digest`，按 `(generation_id, tombstone_digest, policy_digest, query_signature)` 隔离查询缓存；
+6. `search_executor` 读取 `active_generation_id` 与最新 `tombstone_digest`，先按查询时刻构建只含未撤单且在有效期内批次的活集统计视图（TRAP-55），再以活集 N/DF/平均字段长度计算 BM25F，并按 `(generation_id, tombstone_digest, policy_digest, query_signature)` 隔离查询缓存；
 7. `snapshot_journal` 追加不可变链式哈希记录，并出具五维一致性的 `ConsistencyProof`。

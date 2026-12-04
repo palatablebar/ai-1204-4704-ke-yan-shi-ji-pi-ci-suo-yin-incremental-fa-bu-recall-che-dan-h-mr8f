@@ -72,22 +72,34 @@ def detect_validity_window_overlaps(
 def merge_generation_snapshot(
     parent_snapshot: dict[str, Any] | None,
     delta: InvertedDeltaSegment,
+    blocked_lot_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """将增量倒排段合并至父世代快照，重建合并倒排表、BM25F 字段均值与文档频率。"""
+    """将增量倒排段合并至父世代快照，重建合并倒排表、BM25F 字段均值与文档频率。
+
+    ``blocked_lot_ids`` 为当前已激活撤单墓碑覆盖的批次集合（TRAP-56）。命中该集合的批次
+    无论来自父世代残留还是本次增量 UPSERT，都会在落盘前被物理净化：不进入文档集、不写入
+    倒排表、不参与任何词频/字段长度统计，避免已撤批次继续占位、稀释稀有词统计并拦下健康
+    批次。增量段本身（delta_segments 原始载荷）保持不可变，净化只作用于合并后的新世代。
+    """
+    blocked = {str(lot_id) for lot_id in (blocked_lot_ids or set())}
     merged_docs: dict[str, dict[str, Any]] = {}
     merged_postings_map: dict[str, dict[str, dict[str, int]]] = defaultdict(dict)
 
     if parent_snapshot is not None:
         for lot_id, doc in parent_snapshot.get("documents", {}).items():
+            if str(lot_id) in blocked:
+                continue
             merged_docs[str(lot_id)] = dict(doc)
         for term, entries in parent_snapshot.get("postings", {}).items():
             for entry in entries:
                 lid = str(entry["lot_id"])
+                if lid in blocked:
+                    continue
                 merged_postings_map[str(term)][lid] = {
                     str(k): int(v) for k, v in entry["field_tf"].items()
                 }
 
-    removed_lots = set(delta.deleted_lot_ids) | set(delta.documents.keys())
+    removed_lots = set(delta.deleted_lot_ids) | set(delta.documents.keys()) | blocked
     if removed_lots:
         for lid in delta.deleted_lot_ids:
             merged_docs.pop(lid, None)
@@ -101,10 +113,15 @@ def merge_generation_snapshot(
             merged_postings_map.pop(term, None)
 
     for lot_id, doc_obj in delta.documents.items():
+        if lot_id in blocked:
+            # 已撤批次的增量 UPSERT 不得占位：跳过文档与倒排写入。
+            continue
         merged_docs[lot_id] = doc_obj.to_dict()
 
     for term, entries in delta.postings.items():
         for entry in entries:
+            if entry.lot_id in blocked:
+                continue
             merged_postings_map[term][entry.lot_id] = dict(entry.field_tf)
 
     sorted_docs = {lid: merged_docs[lid] for lid in sorted(merged_docs)}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from reagent_index_ops.core.index_catalog import IndexCatalog, OptimisticLockError
 from reagent_index_ops.inverted_delta.contracts import InvertedDeltaSegment
 
@@ -12,6 +14,20 @@ from .contracts import (
     WindowOverlapConflictError,
     WindowOverlapFinding,
 )
+
+
+def build_commit_journal_payload(receipt: CommitReceipt) -> dict[str, Any]:
+    """构造发布台账 COMMIT 事件的确定性载荷（供同事务留痕与事后补录共用同一口径）。"""
+    return {
+        "committed": receipt.committed,
+        "parent_generation_id": receipt.parent_generation_id,
+        "segment_id": receipt.segment_id,
+        "doc_count": receipt.doc_count,
+        "activated": receipt.activated,
+        "overlap_count": len(receipt.overlaps),
+        "rejection_code": receipt.rejection_code,
+        "suppressed_tombstone_lots": list(receipt.suppressed_tombstone_lots),
+    }
 
 
 class SegmentCommitterService:
@@ -27,14 +43,34 @@ class SegmentCommitterService:
         base_generation_id: str | None = None,
         auto_activate: bool = True,
         allow_window_overlap: bool | None = None,
+        record_journal: bool = False,
     ) -> CommitReceipt:
-        """以乐观锁原子提交增量倒排段，生成新的不可变索引世代。"""
+        """以乐观锁原子提交增量倒排段，生成新的不可变索引世代。
+
+        ``record_journal=True`` 时，发布台账 COMMIT 留痕与倒排世代落盘、旧缓存失效在同一
+        SQLite 事务内完成（TRAP-57）：台账写入失败整体回滚，线上保留旧版世代。提交前还会
+        读取当前激活撤单墓碑，将已撤批次从合并快照中物理净化，使其无法继续占位（TRAP-56）。
+        """
         state = self.catalog.get_state()
         parent_id = base_generation_id if base_generation_id is not None else state.active_generation_id
         parent_record = self.catalog.get_generation(parent_id) if parent_id else None
         parent_snapshot = parent_record["snapshot"] if parent_record else None
 
-        merged_snapshot = merge_generation_snapshot(parent_snapshot, delta)
+        blocked_lot_ids = {
+            str(row["lot_id"]) for row in self.catalog.list_active_tombstones()
+        }
+        parent_doc_ids = (
+            set(parent_snapshot.get("documents", {}).keys()) if parent_snapshot else set()
+        )
+        suppressed_lots = tuple(
+            sorted(blocked_lot_ids & (set(delta.documents.keys()) | parent_doc_ids))
+        )
+
+        merged_snapshot = merge_generation_snapshot(
+            parent_snapshot,
+            delta,
+            blocked_lot_ids=blocked_lot_ids,
+        )
         overlaps = detect_validity_window_overlaps(merged_snapshot["documents"])
 
         policy_allow = bool(
@@ -44,7 +80,23 @@ class SegmentCommitterService:
         if overlaps and not effective_allow:
             raise WindowOverlapConflictError(overlaps)
 
-        generation_id, new_lock_version, new_epoch = self.catalog.commit_generation_atomic(
+        journal_event: dict[str, Any] | None = None
+        if record_journal:
+            journal_event = {
+                "event_type": "COMMIT",
+                "payload": {
+                    "committed": True,
+                    "parent_generation_id": parent_id,
+                    "segment_id": delta.segment_id,
+                    "doc_count": int(merged_snapshot["doc_count"]),
+                    "activated": auto_activate,
+                    "overlap_count": len(overlaps),
+                    "rejection_code": None,
+                    "suppressed_tombstone_lots": list(suppressed_lots),
+                },
+            }
+
+        generation_id, new_lock_version, new_epoch, journal_seq_no = self.catalog.commit_generation_atomic(
             expected_lock_version=expected_lock_version,
             parent_generation_id=parent_id,
             segment_id=delta.segment_id,
@@ -52,6 +104,7 @@ class SegmentCommitterService:
             snapshot_payload=merged_snapshot,
             overlaps=[item.to_dict() for item in overlaps],
             auto_activate=auto_activate,
+            journal_event=journal_event,
         )
 
         return CommitReceipt(
@@ -64,6 +117,8 @@ class SegmentCommitterService:
             doc_count=int(merged_snapshot["doc_count"]),
             activated=auto_activate,
             overlaps=overlaps,
+            suppressed_tombstone_lots=suppressed_lots,
+            journal_seq_no=journal_seq_no,
         )
 
     def try_commit_delta(
@@ -73,6 +128,7 @@ class SegmentCommitterService:
         base_generation_id: str | None = None,
         auto_activate: bool = True,
         allow_window_overlap: bool | None = None,
+        record_journal: bool = False,
     ) -> CommitReceipt:
         """非抛错形式尝试提交，发生乐观锁冲突或时间窗拦截时返回结构化拒绝回执。"""
         state = self.catalog.get_state()
@@ -83,6 +139,7 @@ class SegmentCommitterService:
                 base_generation_id=base_generation_id,
                 auto_activate=auto_activate,
                 allow_window_overlap=allow_window_overlap,
+                record_journal=record_journal,
             )
         except OptimisticLockError as exc:
             return CommitReceipt(

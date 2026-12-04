@@ -9,6 +9,7 @@ from reagent_index_ops.epoch_switcher.contracts import EpochSwitchReceipt
 from reagent_index_ops.recall_revoker.contracts import RevocationExecutionResult
 from reagent_index_ops.search_executor.contracts import SearchResponse
 from reagent_index_ops.segment_committer.contracts import CommitReceipt
+from reagent_index_ops.segment_committer.service import build_commit_journal_payload
 
 from .contracts import ConsistencyProof, JournalEntry, JournalEventType
 from .ledger_verifier import build_consistency_proof
@@ -39,15 +40,7 @@ class SnapshotJournalService:
             event_type=event_type.value,
             generation_id=receipt.generation_id,
             lock_version=receipt.lock_version,
-            payload={
-                "committed": receipt.committed,
-                "parent_generation_id": receipt.parent_generation_id,
-                "segment_id": receipt.segment_id,
-                "doc_count": receipt.doc_count,
-                "activated": receipt.activated,
-                "overlap_count": len(receipt.overlaps),
-                "rejection_code": receipt.rejection_code,
-            },
+            payload=build_commit_journal_payload(receipt),
         )
         return self._to_entry(raw)
 

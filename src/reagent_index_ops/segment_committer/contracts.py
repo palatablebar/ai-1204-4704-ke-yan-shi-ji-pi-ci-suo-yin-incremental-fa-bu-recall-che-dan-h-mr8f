@@ -97,6 +97,8 @@ class CommitReceipt:
     overlaps: tuple[WindowOverlapFinding, ...]
     rejection_code: str | None = None
     rejection_reason: str | None = None
+    suppressed_tombstone_lots: tuple[str, ...] = ()
+    journal_seq_no: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,4 +114,6 @@ class CommitReceipt:
             "overlaps": [item.to_dict() for item in self.overlaps],
             "rejection_code": self.rejection_code,
             "rejection_reason": self.rejection_reason,
+            "suppressed_tombstone_lots": list(self.suppressed_tombstone_lots),
+            "journal_seq_no": self.journal_seq_no,
         }

@@ -71,13 +71,21 @@ class ReagentIndexRuntime:
             records=ingested.accepted,
             reference_timestamp=query_time,
         )
+        # 倒排世代落盘、发布台账留痕与旧缓存失效在同一 SQLite 事务内生效（TRAP-57）；
+        # 同时提交侧会净化当前已撤单墓碑覆盖的批次（TRAP-56）。
         receipt = self.committer.try_commit_delta(
             delta=delta,
             expected_lock_version=expected_lock_version,
             auto_activate=auto_activate,
             allow_window_overlap=allow_window_overlap,
+            record_journal=True,
         )
-        entry = self.journal.record_commit(receipt)
+        # 被乐观锁/时间窗拦截的提交未进入写事务，需要单独补一条 COMMIT_REJECTED 台账。
+        if not receipt.committed:
+            entry = self.journal.record_commit(receipt)
+            journal_seq_no = entry.seq_no
+        else:
+            journal_seq_no = receipt.journal_seq_no
         return {
             "ingestion": {
                 "batch_name": ingested.batch_name,
@@ -92,7 +100,7 @@ class ReagentIndexRuntime:
                 "unique_terms": len(delta.postings),
             },
             "commit_receipt": receipt.to_dict(),
-            "journal_seq_no": entry.seq_no,
+            "journal_seq_no": journal_seq_no,
         }
 
     def revoke_and_optionally_rollback(

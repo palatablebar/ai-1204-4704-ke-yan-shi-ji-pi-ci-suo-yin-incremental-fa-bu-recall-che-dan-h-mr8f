@@ -319,8 +319,15 @@ class IndexCatalog:
         overlaps: list[dict[str, Any]],
         auto_activate: bool = True,
         created_at: str | None = None,
-    ) -> tuple[str, int, int]:
-        """在 SQLite 事务内按乐观锁版本原子提交新世代与增量段（TRAP-26）。"""
+        journal_event: dict[str, Any] | None = None,
+    ) -> tuple[str, int, int, int | None]:
+        """在单个 SQLite 事务内按乐观锁版本原子提交新世代、增量段、台账留痕与缓存失效。
+
+        ``journal_event`` 形如 ``{"event_type": "COMMIT", "payload": {...}}``。一旦提供，
+        发布台账写入与倒排世代落盘、旧查询缓存清理在同一事务内生效（TRAP-57）：台账写入
+        失败时整个事务回滚，锁版本、激活世代指针与缓存全部保留旧版，杜绝「世代已发布但
+        台账断链」或「缓存未失效」的半成品状态。返回值末位为台账序号（未启用台账时为 None）。
+        """
         timestamp = created_at or utc_now_iso()
         manifest_digest = canonical_digest(snapshot_payload)
         segment_digest = canonical_digest(segment_payload)
@@ -406,8 +413,20 @@ class IndexCatalog:
                         "DELETE FROM query_cache WHERE generation_id != ?",
                         (generation_id,),
                     )
+
+                journal_seq_no: int | None = None
+                if journal_event is not None:
+                    entry = self._insert_journal_row(
+                        event_type=str(journal_event.get("event_type", "COMMIT")),
+                        generation_id=generation_id,
+                        lock_version=expected_lock_version + 1,
+                        payload=dict(journal_event.get("payload", {})),
+                        recorded_at=timestamp,
+                    )
+                    journal_seq_no = int(entry["seq_no"])
+
                 self._conn.execute("COMMIT")
-                return generation_id, expected_lock_version + 1, next_epoch
+                return generation_id, expected_lock_version + 1, next_epoch, journal_seq_no
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -670,6 +689,49 @@ class IndexCatalog:
             )
             return total, valid
 
+    def _insert_journal_row(
+        self,
+        event_type: str,
+        generation_id: str | None,
+        lock_version: int,
+        payload: dict[str, Any],
+        recorded_at: str,
+    ) -> dict[str, Any]:
+        """在已开启的事务内追加一条链式哈希台账记录（调用方负责事务边界）。"""
+        last = self._conn.execute(
+            "SELECT entry_hash FROM snapshot_journal ORDER BY seq_no DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = str(last["entry_hash"]) if last is not None else "GENESIS"
+        body = {
+            "event_type": event_type,
+            "generation_id": generation_id,
+            "lock_version": lock_version,
+            "prev_hash": prev_hash,
+            "payload": payload,
+            "recorded_at": recorded_at,
+        }
+        entry_hash = canonical_digest(body)
+        payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        cursor = self._conn.execute(
+            """
+            INSERT INTO snapshot_journal (
+                event_type, generation_id, lock_version, prev_hash,
+                entry_hash, payload_json, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (event_type, generation_id, lock_version, prev_hash, entry_hash, payload_json, recorded_at),
+        )
+        return {
+            "seq_no": int(cursor.lastrowid),
+            "event_type": event_type,
+            "generation_id": generation_id,
+            "lock_version": lock_version,
+            "prev_hash": prev_hash,
+            "entry_hash": entry_hash,
+            "payload": payload,
+            "recorded_at": recorded_at,
+        }
+
     def append_journal_entry(
         self,
         event_type: str,
@@ -678,46 +740,20 @@ class IndexCatalog:
         payload: dict[str, Any],
         recorded_at: str | None = None,
     ) -> dict[str, Any]:
-        """向不可变链式哈希审计台账追加一条记录。"""
+        """向不可变链式哈希审计台账追加一条记录（独立事务）。"""
         ts = recorded_at or utc_now_iso()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                last = self._conn.execute(
-                    "SELECT entry_hash FROM snapshot_journal ORDER BY seq_no DESC LIMIT 1"
-                ).fetchone()
-                prev_hash = str(last["entry_hash"]) if last is not None else "GENESIS"
-                body = {
-                    "event_type": event_type,
-                    "generation_id": generation_id,
-                    "lock_version": lock_version,
-                    "prev_hash": prev_hash,
-                    "payload": payload,
-                    "recorded_at": ts,
-                }
-                entry_hash = canonical_digest(body)
-                payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO snapshot_journal (
-                        event_type, generation_id, lock_version, prev_hash,
-                        entry_hash, payload_json, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (event_type, generation_id, lock_version, prev_hash, entry_hash, payload_json, ts),
+                entry = self._insert_journal_row(
+                    event_type=event_type,
+                    generation_id=generation_id,
+                    lock_version=lock_version,
+                    payload=payload,
+                    recorded_at=ts,
                 )
-                seq_no = int(cursor.lastrowid)
                 self._conn.execute("COMMIT")
-                return {
-                    "seq_no": seq_no,
-                    "event_type": event_type,
-                    "generation_id": generation_id,
-                    "lock_version": lock_version,
-                    "prev_hash": prev_hash,
-                    "entry_hash": entry_hash,
-                    "payload": payload,
-                    "recorded_at": ts,
-                }
+                return entry
             except Exception:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")

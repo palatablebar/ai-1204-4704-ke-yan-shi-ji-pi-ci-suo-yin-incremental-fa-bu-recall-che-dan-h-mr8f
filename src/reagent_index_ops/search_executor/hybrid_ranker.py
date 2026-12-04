@@ -6,6 +6,8 @@ import math
 from datetime import datetime, timezone
 from typing import Any
 
+from reagent_index_ops.inverted_delta.contracts import INDEX_FIELDS
+
 from .contracts import EmptyStateCode, EvaluationMetrics, SearchHit
 
 
@@ -71,19 +73,97 @@ def cosine_similarity(vec_a: tuple[float, ...] | list[float], vec_b: tuple[float
     return max(-1.0, min(1.0, dot / (na * nb)))
 
 
+def build_live_search_view(
+    snapshot: dict[str, Any],
+    query_epoch_sec: int,
+    active_tombstone_lots: set[str],
+) -> dict[str, Any]:
+    """在查询时构建「未撤单且仍在半开有效期内」批次的活集统计视图（TRAP-55）。
+
+    集中撤单或过期采用墓碑原地屏蔽 + 延迟物理净化策略时，已死批次仍残留在不可变世代
+    快照中。若直接沿用全量快照的文档频率（DF）、文档总数与字段平均长度，稀有词的 IDF
+    与 BM25F 长度归一化会被死批次稀释/抬高，进而颠倒健康批次的排位。
+
+    本函数仅做一次 O(文档数 + 倒排项数) 的确定性只读扫描，重建仅由活集批次贡献的：
+      - ``live_doc_ids``：活集批次号集合；
+      - ``total_docs``：活集文档总数；
+      - ``doc_freq``：每个词项在活集内的文档频率；
+      - ``field_length_sums`` / ``avg_field_lengths``：活集字段长度总和与均值。
+
+    扫描不触碰写入路径，也不修改世代快照，因此在线查询在大批量撤单/过期下仍保持有界、
+    稳定的响应时间，且统计口径与最终参与排位的健康批次严格一致。
+    """
+    documents: dict[str, dict[str, Any]] = snapshot.get("documents", {})
+    postings: dict[str, list[dict[str, Any]]] = snapshot.get("postings", {})
+
+    live_doc_ids: set[str] = set()
+    field_length_sums: dict[str, int] = {field: 0 for field in INDEX_FIELDS}
+    for lot_id, doc in documents.items():
+        if lot_id in active_tombstone_lots:
+            continue
+        start_sec = int(doc["start_epoch_sec"])
+        end_sec = int(doc["end_epoch_sec"])
+        if not (start_sec <= query_epoch_sec < end_sec):
+            continue
+        live_doc_ids.add(lot_id)
+        doc_field_lengths = doc.get("field_lengths", {})
+        for field in INDEX_FIELDS:
+            field_length_sums[field] += int(doc_field_lengths.get(field, 0))
+
+    total_live = len(live_doc_ids)
+    live_doc_freq: dict[str, int] = {}
+    for term, entries in postings.items():
+        df = 0
+        for entry in entries:
+            if str(entry["lot_id"]) in live_doc_ids:
+                df += 1
+        if df > 0:
+            live_doc_freq[term] = df
+
+    avg_field_lengths: dict[str, float] = {
+        field: round(field_length_sums[field] / total_live, 6) if total_live > 0 else 0.0
+        for field in INDEX_FIELDS
+    }
+
+    return {
+        "live_doc_ids": live_doc_ids,
+        "total_docs": total_live,
+        "doc_freq": live_doc_freq,
+        "field_length_sums": field_length_sums,
+        "avg_field_lengths": avg_field_lengths,
+    }
+
+
 def compute_bm25f_scores(
     snapshot: dict[str, Any],
     query_tokens: list[str],
     bm25f_cfg: dict[str, Any],
+    live_view: dict[str, Any] | None = None,
 ) -> dict[str, float]:
-    """在索引世代快照上计算多域加权 BM25F 相关性分。"""
+    """在索引世代快照上计算多域加权 BM25F 相关性分。
+
+    当提供 ``live_view`` 时，IDF 的文档总数/文档频率以及字段长度归一化均值全部取自查询
+    时刻的活集（未撤单且在有效期内）视图，避免延迟净化的死批次扭曲稀有词排位（TRAP-55）。
+    词项级字段词频（TF）仍来自各文档自身倒排项，不随活集变化。
+    """
     documents: dict[str, dict[str, Any]] = snapshot.get("documents", {})
     postings: dict[str, list[dict[str, Any]]] = snapshot.get("postings", {})
-    doc_freq: dict[str, int] = snapshot.get("doc_freq", {})
-    avg_fl: dict[str, float] = snapshot.get("avg_field_lengths", {})
-    total_docs = len(documents)
-    if total_docs == 0 or not query_tokens:
+    if not documents or not query_tokens:
         return {}
+
+    if live_view is not None and int(live_view.get("total_docs", 0)) > 0:
+        total_docs = int(live_view["total_docs"])
+        doc_freq: dict[str, int] = live_view.get("doc_freq", {})
+        avg_fl: dict[str, float] = live_view.get("avg_field_lengths", {})
+        # 统计量（N/DF/平均长度）只由活集贡献，但候选发现仍覆盖快照内全部命中文档，
+        # 确保被撤单/过期文档能进入后续抑制计数与空态码判定，而不是在打分阶段被静默丢弃；
+        # 它们随后会在 rank_candidates_for_query 的墓碑/有效期过滤中被剔除。
+    else:
+        # 无活集（例如查询时刻全部被撤单/过期）时回退全量快照统计，保证候选发现与空态
+        # 判定路径不被破坏；这些候选随后仍会被墓碑/有效期过滤剔除。
+        total_docs = len(documents)
+        doc_freq = snapshot.get("doc_freq", {})
+        avg_fl = snapshot.get("avg_field_lengths", {})
 
     k1 = float(bm25f_cfg.get("k1", 1.35))
     field_weights: dict[str, float] = bm25f_cfg.get("field_weights", {})
@@ -254,7 +334,18 @@ def rank_candidates_for_query(
     if not documents:
         return EmptyStateCode.EMPTY_NO_MATCH, (), 0, 0
 
-    raw_bm25 = compute_bm25f_scores(snapshot, query_tokens, policy.get("bm25f", {}))
+    # 查询时刻活集视图：统计仅由未撤单且落在半开有效期内的批次贡献（TRAP-55）。
+    live_view = build_live_search_view(
+        snapshot=snapshot,
+        query_epoch_sec=query_epoch_sec,
+        active_tombstone_lots=active_tombstone_lots,
+    )
+    raw_bm25 = compute_bm25f_scores(
+        snapshot,
+        query_tokens,
+        policy.get("bm25f", {}),
+        live_view=live_view,
+    )
     candidate_ids = sorted(raw_bm25.keys()) if query_tokens else sorted(documents.keys())
     if not candidate_ids:
         return EmptyStateCode.EMPTY_NO_MATCH, (), 0, 0
