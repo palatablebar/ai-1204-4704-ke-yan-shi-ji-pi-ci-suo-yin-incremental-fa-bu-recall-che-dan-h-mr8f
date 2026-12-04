@@ -1,0 +1,76 @@
+{
+  "batch_name": "degraded-dirty-lots-payload",
+  "query_time": "2026-06-15T00:00:00Z",
+  "records": [
+    {
+      "lot_id": "LOT-BAD-CAS-01",
+      "reagent_code": "RG-ACN-HPLC",
+      "cas_no": "75-05-9",
+      "reagent_name": "乙腈 错误CAS校验位样本",
+      "grade": "HPLC",
+      "purity_pct": 99.9,
+      "storage_temp_c": 20.0,
+      "hazard_level": 3,
+      "pack_volume_ml": 1000.0,
+      "supplier": "未知分装厂",
+      "valid_from": "2026-01-01T00:00:00Z",
+      "valid_until": "2027-01-01T00:00:00Z"
+    },
+    {
+      "lot_id": "LOT-BAD-WINDOW-02",
+      "reagent_code": "RG-DMSO-BIO",
+      "cas_no": "67-68-5",
+      "reagent_name": "二甲基亚砜 倒置有效期样本",
+      "grade": "BIO",
+      "purity_pct": 99.8,
+      "storage_temp_c": 20.0,
+      "hazard_level": 1,
+      "pack_volume_ml": 500.0,
+      "supplier": "麦克林生化",
+      "valid_from": "2027-01-01T00:00:00Z",
+      "valid_until": "2026-01-01T00:00:00Z"
+    },
+    {
+      "lot_id": "LOT-BAD-PURITY-03",
+      "reagent_code": "RG-ETOH-AR",
+      "cas_no": "64-17-5",
+      "reagent_name": "无水乙醇 越界纯度样本",
+      "grade": "AR",
+      "purity_pct": 125.0,
+      "storage_temp_c": 20.0,
+      "hazard_level": 3,
+      "pack_volume_ml": 500.0,
+      "supplier": "国药化学试剂",
+      "valid_from": "2026-01-01T00:00:00Z",
+      "valid_until": "2027-01-01T00:00:00Z"
+    },
+    {
+      "lot_id": "LOT-EXPIRED-BOUNDARY-04",
+      "reagent_code": "RG-IPA-HPLC",
+      "cas_no": "67-63-0",
+      "reagent_name": "异丙醇 恰好在右开边界失效的批次",
+      "grade": "HPLC",
+      "purity_pct": 99.9,
+      "storage_temp_c": 20.0,
+      "hazard_level": 3,
+      "pack_volume_ml": 1000.0,
+      "supplier": "泰坦科学",
+      "valid_from": "2025-06-15T00:00:00Z",
+      "valid_until": "2026-06-15T00:00:00Z"
+    },
+    {
+      "lot_id": "LOT-VALID-BOUNDARY-05",
+      "reagent_code": "RG-IPA-HPLC",
+      "cas_no": "67-63-0",
+      "reagent_name": "异丙醇 恰好在左闭边界生效的接续批次",
+      "grade": "HPLC",
+      "purity_pct": 99.95,
+      "storage_temp_c": 20.0,
+      "hazard_level": 3,
+      "pack_volume_ml": 2500.0,
+      "supplier": "泰坦科学",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "valid_until": "2027-06-15T00:00:00Z"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+# Python 3.11 standard library only
+# Zero third-party packages required for runtime or tests

@@ -1,0 +1,20 @@
+{
+  "orders": [
+    {
+      "order_id": "RCL-2026-0615-01",
+      "lot_ids": ["LOT-ACN-2026B"],
+      "reason": "抽检发现 210nm 紫外本底漂移及微量水分超标，触发紧急批次召回撤单",
+      "severity": "CRITICAL",
+      "issued_at": "2026-06-15T08:30:00Z",
+      "auto_rollback": true
+    },
+    {
+      "order_id": "RCL-2026-0615-02",
+      "lot_ids": ["LOT-THF-2026A"],
+      "reason": "过氧化物试纸检出临界值 35ppm，暂停该批次出库检索",
+      "severity": "HIGH",
+      "issued_at": "2026-06-15T09:10:00Z",
+      "auto_rollback": false
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "policy_version": "2026.06.r1",
+  "bm25f": {
+    "k1": 1.35,
+    "field_weights": {
+      "cas_no": 4.2,
+      "reagent_name": 2.6,
+      "grade_spec": 1.8,
+      "supplier_lot": 1.4,
+      "application_tags": 1.2
+    },
+    "field_b": {
+      "cas_no": 0.15,
+      "reagent_name": 0.65,
+      "grade_spec": 0.45,
+      "supplier_lot": 0.3,
+      "application_tags": 0.55
+    }
+  },
+  "fusion": {
+    "mode": "quantile_rrf",
+    "rrf_k": 30,
+    "bm25_weight": 0.62,
+    "vector_weight": 0.38,
+    "softmax_temperature": 0.12
+  },
+  "commit_guard": {
+    "allow_window_overlap_with_flag": true,
+    "max_batch_size": 5000,
+    "default_query_time": "2026-06-15T00:00:00Z"
+  },
+  "cache": {
+    "enabled": true,
+    "max_entries": 1024
+  },
+  "vector_encoding": {
+    "dimensions": 8,
+    "reference_timestamp": "2026-06-15T00:00:00Z"
+  }
+}

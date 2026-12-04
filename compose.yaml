@@ -1,0 +1,17 @@
+services:
+  reagent-index-ops:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18204:8000"
+    environment:
+      PYTHONPATH: /app/src
+      REAGENT_INDEX_DB: /app/data/reagent_index.sqlite3
+      REAGENT_POLICY_PATH: /app/configs/index_policy.json
+    volumes:
+      - reagent_index_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  reagent_index_data:
